@@ -5,6 +5,7 @@
   "type": "module",
   "scripts": {
     "start": "node server.mjs",
+    "build": "node scripts/build.mjs",
     "test": "node --test tests/*.test.js",
     "check": "node --check src/app.js && node --check src/chart.js && node --check src/data.js && node --check src/indicators.js && node --check src/advanced-indicators.js && node --check src/tools.js"
   }
