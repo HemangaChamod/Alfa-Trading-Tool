@@ -1,0 +1,186 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <meta name="theme-color" content="#080b10" />
+    <title>Alfa Trading — Your Market Workbench</title>
+    <link rel="stylesheet" href="styles.css" />
+  </head>
+  <body>
+    <main id="app" class="app-shell">
+      <header class="topbar">
+        <button class="brand" id="brandButton" title="Fit chart">
+          <span class="brand-mark">A</span><span>ALFA TRADING</span>
+        </button>
+        <div class="search-wrap">
+          <button
+            id="searchButton"
+            class="search-button"
+            aria-haspopup="dialog"
+          >
+            <svg class="search-icon" viewBox="0 0 24 24" aria-hidden="true">
+              <circle cx="11" cy="11" r="6.5"></circle>
+              <path d="m16 16 4 4"></path>
+            </svg>
+            <span id="searchLabel">Search coin or symbol</span>
+            <kbd>/</kbd>
+          </button>
+          <div
+            id="searchPopover"
+            class="popover search-popover hidden"
+            role="dialog"
+            aria-label="Market search"
+          >
+            <input
+              id="searchInput"
+              autocomplete="off"
+              placeholder="Bitcoin, BTC, ETHUSDT…"
+            />
+            <div class="search-filters">
+              <button class="filter active" data-market-filter="all">All</button
+              ><button class="filter" data-market-filter="spot">Spot</button
+              ><button class="filter" data-market-filter="perpetual">
+                Perpetual
+              </button>
+            </div>
+            <div id="searchResults" class="search-results">
+              <div class="empty-state">Loading supported markets…</div>
+            </div>
+          </div>
+        </div>
+        <div class="market-identity">
+          <strong id="pairLabel">BTC/USDT</strong
+          ><span id="venueLabel">BINANCE · SPOT</span>
+        </div>
+        <select id="timeframe" aria-label="Timeframe">
+          <option>1m</option>
+          <option>5m</option>
+          <option>15m</option>
+          <option>1h</option>
+          <option selected>4h</option>
+          <option>1d</option>
+          <option>1w</option>
+        </select>
+        <select id="chartType" aria-label="Chart type">
+          <option value="candles">Candles</option>
+          <option value="line">Line</option>
+        </select>
+        <button id="toolsButton" class="primary-button" aria-expanded="false">
+          Technical Tools <span>＋</span>
+        </button>
+        <button id="fullscreenButton" class="icon-button" title="Full screen">
+          ⛶
+        </button>
+        <div
+          id="connectionStatus"
+          class="connection pending"
+          aria-live="polite"
+        >
+          <i></i><span>Connecting</span>
+        </div>
+      </header>
+
+      <section
+        id="toolsTray"
+        class="tools-tray hidden"
+        aria-label="Technical tools"
+      >
+        <div class="tray-head">
+          <div>
+            <h2>Technical tools</h2>
+            <p>Calculated on the selected venue, pair and timeframe</p>
+          </div>
+          <input id="toolSearch" placeholder="Search 100+ studies…" /><button
+            id="trayClose"
+            class="icon-button"
+          >
+            ×
+          </button>
+        </div>
+        <div id="toolGroups" class="tool-groups"></div>
+      </section>
+
+      <section id="activeStrip" class="active-strip">
+        <span class="strip-label">ACTIVE</span>
+        <div id="activeTools"></div>
+        <button id="clearAll" class="text-button hidden">Clear all</button>
+      </section>
+
+      <section class="chart-stage" id="chartStage">
+        <div class="chart-toolbar">
+          <button id="jumpButton">Jump to date</button
+          ><button id="fitButton">Fit</button
+          ><button id="latestButton">Latest</button
+          ><button
+            id="asOfButton"
+            title="Inspect only information known as of a candle"
+          >
+            As-of: off
+          </button>
+          <span id="ohlcReadout" class="ohlc-readout"
+            >Move across the chart for candle details</span
+          >
+          <button id="saveLayout">Save layout</button
+          ><button id="restoreLayout">Restore default</button>
+        </div>
+        <div id="loadingOverlay" class="loading-overlay">
+          <div class="spinner"></div>
+          <strong>Loading exact market candles</strong
+          ><span>No synthetic data is used</span>
+        </div>
+        <canvas
+          id="chartCanvas"
+          tabindex="0"
+          aria-label="Interactive crypto price chart"
+        ></canvas>
+        <div id="chartNotice" class="chart-notice hidden"></div>
+      </section>
+
+      <footer class="statusbar">
+        <span id="candleState">—</span
+        ><span id="dataMeta">UTC candle boundaries · Base asset volume</span
+        ><span class="spacer"></span
+        ><span>Wheel zoom · drag pan · double-click latest</span>
+      </footer>
+    </main>
+
+    <dialog id="settingsDialog">
+      <form method="dialog">
+        <div class="dialog-head">
+          <div>
+            <h3 id="settingsTitle">Tool settings</h3>
+            <p id="settingsDescription"></p>
+          </div>
+          <button value="cancel" class="icon-button">×</button>
+        </div>
+        <div id="settingsFields" class="settings-fields"></div>
+        <div class="dialog-actions">
+          <button value="cancel">Cancel</button
+          ><button id="settingsApply" value="default" class="primary-button">
+            Apply
+          </button>
+        </div>
+      </form>
+    </dialog>
+    <dialog id="dateDialog">
+      <form method="dialog">
+        <div class="dialog-head">
+          <h3>Jump to date</h3>
+          <button value="cancel" class="icon-button">×</button>
+        </div>
+        <label
+          >Date and time (UTC)<input id="jumpDate" type="datetime-local"
+        /></label>
+        <div class="dialog-actions">
+          <button value="cancel">Cancel</button
+          ><button id="jumpApply" value="default" class="primary-button">
+            Jump
+          </button>
+        </div>
+      </form>
+    </dialog>
+    <div id="toast" class="toast hidden"></div>
+    <script type="module" src="src/app.js"></script>
+  </body>
+</html>
