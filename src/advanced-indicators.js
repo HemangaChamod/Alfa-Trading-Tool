@@ -533,7 +533,216 @@ function marketEvents(candles, mode) {
         });
       }
     }
+    return patterns(events);
   }
+  return marketEventsTail(candles, mode, pts, events, a);
+}
+
+export function buildVolumeProfile(trades, binCount = 48, tickSize = 0.01) {
+  if (!Array.isArray(trades) || !trades.length) return null;
+  const prices = trades.map((trade) => trade.price);
+  const minPrice = Math.min(...prices);
+  const maxPrice = Math.max(...prices);
+  const safeTick = Number.isFinite(tickSize) && tickSize > 0 ? tickSize : 0.01;
+  const rawStep = Math.max(safeTick, (maxPrice - minPrice) / binCount);
+  const step = Math.max(
+    safeTick,
+    Math.ceil(rawStep / safeTick) * safeTick,
+  );
+  const buckets = new Map();
+
+  for (const trade of trades) {
+    const bucketIndex = Math.floor((trade.price - minPrice) / step);
+    const price = minPrice + bucketIndex * step;
+    const bucket = buckets.get(bucketIndex) || {
+      price,
+      low: price,
+      high: price + step,
+      buy: 0,
+      sell: 0,
+      total: 0,
+      trades: 0,
+    };
+    if (trade.buyerMaker) bucket.sell += trade.quantity;
+    else bucket.buy += trade.quantity;
+    bucket.total += trade.quantity;
+    bucket.trades += 1;
+    buckets.set(bucketIndex, bucket);
+  }
+
+  const bins = [...buckets.values()].sort((a, b) => a.price - b.price);
+  const totalVolume = bins.reduce((sum, bin) => sum + bin.total, 0);
+  const pocIndex = bins.reduce(
+    (best, bin, index) => (bin.total > bins[best].total ? index : best),
+    0,
+  );
+  const included = new Set([pocIndex]);
+  let valueVolume = bins[pocIndex].total;
+  let lower = pocIndex - 1;
+  let upper = pocIndex + 1;
+
+  while (valueVolume < totalVolume * 0.7 && (lower >= 0 || upper < bins.length)) {
+    const lowerVolume = lower >= 0 ? bins[lower].total : -1;
+    const upperVolume = upper < bins.length ? bins[upper].total : -1;
+    if (upperVolume >= lowerVolume) {
+      included.add(upper);
+      valueVolume += bins[upper].total;
+      upper += 1;
+    } else {
+      included.add(lower);
+      valueVolume += bins[lower].total;
+      lower -= 1;
+    }
+  }
+
+  const valueIndexes = [...included].sort((a, b) => a - b);
+  return {
+    bins,
+    step,
+    totalVolume,
+    poc: bins[pocIndex].price + step / 2,
+    val: bins[valueIndexes[0]].low,
+    vah: bins[valueIndexes.at(-1)].high,
+  };
+}
+
+export function buildFootprint(
+  trades,
+  candles,
+  tickSize = 0.01,
+  priceRows = 40,
+) {
+  if (!Array.isArray(trades) || !trades.length || !candles.length) return null;
+  const minPrice = Math.min(...trades.map((trade) => trade.price));
+  const maxPrice = Math.max(...trades.map((trade) => trade.price));
+  const safeTick = Number.isFinite(tickSize) && tickSize > 0 ? tickSize : 0.01;
+  const rawStep = Math.max(safeTick, (maxPrice - minPrice) / priceRows);
+  const step = Math.max(
+    safeTick,
+    Math.ceil(rawStep / safeTick) * safeTick,
+  );
+  const byCandle = new Map();
+  let maxCellVolume = 0;
+  let candleIndex = 0;
+
+  for (const trade of trades) {
+    while (
+      candleIndex < candles.length - 1 &&
+      candles[candleIndex].closeTime < trade.time
+    ) {
+      candleIndex += 1;
+    }
+    const candle = candles[candleIndex];
+    if (!candle || trade.time < candle.time || trade.time > candle.closeTime) {
+      continue;
+    }
+    const bucket = Math.floor(trade.price / step) * step;
+    const candleCells = byCandle.get(candleIndex) || new Map();
+    const cell = candleCells.get(bucket) || {
+      price: bucket,
+      buy: 0,
+      sell: 0,
+      total: 0,
+    };
+    if (trade.buyerMaker) cell.sell += trade.quantity;
+    else cell.buy += trade.quantity;
+    cell.total += trade.quantity;
+    maxCellVolume = Math.max(maxCellVolume, cell.total);
+    candleCells.set(bucket, cell);
+    byCandle.set(candleIndex, candleCells);
+  }
+
+  return {
+    rows: [...byCandle.entries()].map(([index, cells]) => ({
+      index,
+      cells: [...cells.values()].sort((a, b) => a.price - b.price),
+    })),
+    step,
+    maxCellVolume,
+  };
+}
+
+function tradeStudyStatus(data, name) {
+  if (!data) {
+    return {
+      kind: "studyStatus",
+      message: `${name}: waiting for exact aggregate trades`,
+    };
+  }
+  if (data.loading) {
+    return {
+      kind: "studyStatus",
+      message: `${name}: loading ${data.progress?.trades?.toLocaleString() || 0} trades…`,
+    };
+  }
+  if (data.error) {
+    return { kind: "studyStatus", message: `${name}: ${data.error}` };
+  }
+  if (!data.complete) {
+    return {
+      kind: "studyStatus",
+      message: `${name}: trade range is not complete`,
+    };
+  }
+  return null;
+}
+
+function calculateTradeStudy(id, candles, settings, context) {
+  const data = context.tradeData;
+  const name = context.toolName || "Trade study";
+  const status = tradeStudyStatus(data, name);
+  if (status) return status;
+  const tickSize = context.market?.tickSize || 0.01;
+
+  if (id === "footprint") {
+    const footprint = buildFootprint(
+      data.trades,
+      candles,
+      tickSize,
+      Number(settings.priceRows) || 40,
+    );
+    return footprint
+      ? {
+          kind: "footprint",
+          ...footprint,
+          startTime: data.startTime,
+          endTime: data.endTime,
+          tradeCount: data.trades.length,
+        }
+      : { kind: "studyStatus", message: `${name}: no trades in range` };
+  }
+
+  const profile = buildVolumeProfile(
+    data.trades,
+    Number(settings.bins) || 48,
+    tickSize,
+  );
+  if (!profile) {
+    return { kind: "studyStatus", message: `${name}: no trades in range` };
+  }
+  if (id === "profile_levels") {
+    return {
+      kind: "levels",
+      sessions: [
+        {
+          start: data.startTime,
+          end: data.endTime,
+          levels: { POC: profile.poc, VAH: profile.vah, VAL: profile.val },
+        },
+      ],
+    };
+  }
+  return {
+    kind: "volumeProfile",
+    ...profile,
+    startTime: data.startTime,
+    endTime: data.endTime,
+    tradeCount: data.trades.length,
+    label: name,
+  };
+}
+
+function marketEventsTail(candles, mode, pts, events, a) {
   if (mode === "bos" || mode === "choch") {
     let trend = 0;
     for (const p of pts) {
@@ -1198,6 +1407,12 @@ export function calculateAdvanced(id, candles, settings = {}, context = {}) {
           "Anchored VWAP",
         ),
       ]);
+    case "fixed_profile":
+    case "session_profile":
+    case "visible_profile":
+    case "profile_levels":
+    case "footprint":
+      return calculateTradeStudy(id, candles, settings, context);
     case "volume_delta":
       return pane(
         [line(volumeDelta(candles), blue, "Actual taker volume delta")],

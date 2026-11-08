@@ -419,6 +419,109 @@ export class AlfaChart {
   drawStudy(s, start, end, rect, b) {
     const r = s.result,
       g = this.ctx;
+    if (r.kind === "studyStatus") {
+      g.save();
+      g.font = "10px system-ui";
+      const width = Math.min(430, g.measureText(r.message).width + 18);
+      g.fillStyle = "rgba(12,19,29,.9)";
+      g.strokeStyle = "#34425a";
+      g.fillRect(8, rect.top + 8, width, 28);
+      g.strokeRect(8.5, rect.top + 8.5, width - 1, 27);
+      g.fillStyle = "#a9b8cc";
+      g.textAlign = "left";
+      g.fillText(r.message, 17, rect.top + 26);
+      g.restore();
+      return;
+    }
+    if (r.kind === "volumeProfile") {
+      const edge = this.width - 72;
+      const maxWidth = Math.min(260, (this.width - 72) * 0.3);
+      const maxVolume = Math.max(1, ...r.bins.map((bin) => bin.total));
+      for (const bin of r.bins) {
+        const top = this.yFor(bin.high, b, rect.top, rect.bottom);
+        const bottom = this.yFor(bin.low, b, rect.top, rect.bottom);
+        const height = Math.max(1, bottom - top);
+        const width = (bin.total / maxVolume) * maxWidth;
+        const buyWidth = bin.total ? width * (bin.buy / bin.total) : 0;
+        g.fillStyle = "rgba(255,92,119,.34)";
+        g.fillRect(edge - width, top, width - buyWidth, height);
+        g.fillStyle = "rgba(32,201,151,.42)";
+        g.fillRect(edge - buyWidth, top, buyWidth, height);
+      }
+      for (const [name, price] of [
+        ["POC", r.poc],
+        ["VAH", r.vah],
+        ["VAL", r.val],
+      ]) {
+        const y = this.yFor(price, b, rect.top, rect.bottom);
+        g.strokeStyle = name === "POC" ? "#f5b942" : "#7084a3";
+        g.setLineDash(name === "POC" ? [] : [4, 3]);
+        g.beginPath();
+        g.moveTo(edge - maxWidth, y);
+        g.lineTo(edge, y);
+        g.stroke();
+        g.setLineDash([]);
+        g.fillStyle = name === "POC" ? "#f5b942" : "#8fa1bb";
+        g.font = "9px ui-monospace";
+        g.textAlign = "right";
+        g.fillText(name, edge - 4, y - 2);
+      }
+      g.fillStyle = "#8290a4";
+      g.font = "9px system-ui";
+      g.textAlign = "right";
+      g.fillText(
+        `${r.label.toUpperCase()} · ${r.tradeCount.toLocaleString()} TRADES`,
+        edge - 5,
+        rect.top + 13,
+      );
+      return;
+    }
+    if (r.kind === "footprint") {
+      const candleWidth = (this.width - 72) / Math.max(1, end - start);
+      for (const row of r.rows) {
+        if (row.index < start || row.index >= end) continue;
+        const x = this.xFor(row.index, start, end);
+        for (const cell of row.cells) {
+          const top = this.yFor(
+            cell.price + r.step,
+            b,
+            rect.top,
+            rect.bottom,
+          );
+          const bottom = this.yFor(cell.price, b, rect.top, rect.bottom);
+          const alpha = 0.12 + 0.58 * (cell.total / r.maxCellVolume);
+          g.fillStyle =
+            cell.buy >= cell.sell
+              ? `rgba(32,201,151,${alpha})`
+              : `rgba(255,92,119,${alpha})`;
+          g.fillRect(
+            x - candleWidth * 0.46,
+            top,
+            candleWidth * 0.92,
+            Math.max(1, bottom - top),
+          );
+          if (candleWidth >= 46 && bottom - top >= 9) {
+            g.fillStyle = "#e3ebf7";
+            g.font = "8px ui-monospace";
+            g.textAlign = "center";
+            g.fillText(
+              `${fmt(cell.sell, 3)} | ${fmt(cell.buy, 3)}`,
+              x,
+              top + Math.min(9, bottom - top - 1),
+            );
+          }
+        }
+      }
+      g.fillStyle = "#8290a4";
+      g.font = "9px system-ui";
+      g.textAlign = "right";
+      g.fillText(
+        `FOOTPRINT · ${r.tradeCount.toLocaleString()} EXACT TRADES`,
+        this.width - 77,
+        rect.top + 13,
+      );
+      return;
+    }
     if (r.kind === "overlay") {
       for (const l of r.lines)
         this.line(
@@ -547,7 +650,8 @@ export class AlfaChart {
           const x1 = this.xFor(Math.max(start, si), start, end),
             x2 = this.xFor(Math.min(end, ei < 0 ? end : ei), start, end),
             y = this.yFor(val, b, rect.top, rect.bottom);
-          g.strokeStyle = name === "P" ? "#f5b942" : "#4d6282";
+          g.strokeStyle =
+            name === "P" || name === "POC" ? "#f5b942" : "#4d6282";
           g.beginPath();
           g.moveTo(x1, y);
           g.lineTo(x2, y);

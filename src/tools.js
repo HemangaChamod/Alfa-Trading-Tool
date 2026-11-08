@@ -182,25 +182,33 @@ export const TOOL_GROUPS = [
   {
     name: "7 — Volume by price & order flow",
     tools: [
-      u(
+      f(
         "fixed_profile",
         "Fixed-range Volume Profile",
-        "Exact historical volume-at-price requires complete trade-level data for a user-selected range; Binance klines do not contain it.",
+        "overlay",
+        { rangeCandles: 30, bins: 48 },
+        "Exact Binance aggregate trades across the latest configured candle range. The range is fixed when applied.",
       ),
-      u(
+      f(
         "session_profile",
         "Session Volume Profile",
-        "Exact historical volume-at-price requires complete trade-level data; candle volume cannot be distributed across prices honestly.",
+        "overlay",
+        { bins: 48 },
+        "Exact Binance aggregate trades for the current UTC session, updated by the live trade stream.",
       ),
-      u(
+      f(
         "visible_profile",
         "Visible-range Volume Profile",
-        "Requires fetching and verifying every trade in the visible range; not available from the current candle pipeline.",
+        "overlay",
+        { bins: 48 },
+        "Exact Binance aggregate trades for the visible chart range; automatically reloads after zooming or panning.",
       ),
-      u(
+      f(
         "profile_levels",
         "POC / VAH / VAL",
-        "Depends on an exact volume-at-price profile and is therefore unavailable without full trade history.",
+        "overlay",
+        { bins: 48 },
+        "POC and 70% value-area levels calculated from exact trades in the visible range.",
       ),
       f(
         "volume_delta",
@@ -216,10 +224,12 @@ export const TOOL_GROUPS = [
         {},
         "Cumulative exact candle-level taker volume delta.",
       ),
-      u(
+      f(
         "footprint",
         "Footprint",
-        "Requires complete trade-at-price history. A candle-level estimate would not be a real footprint.",
+        "overlay",
+        { priceRows: 40 },
+        "Actual buyer-initiated and seller-initiated aggregate trade volume at price for visible candles. Zoom in for numeric cells.",
       ),
       f(
         "taker_imbalance",

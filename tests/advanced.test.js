@@ -5,6 +5,8 @@ import { calculate } from "../src/indicators.js";
 import {
   calculateAdvanced,
   adx,
+  buildFootprint,
+  buildVolumeProfile,
   cci,
   ichimoku,
   parabolicSar,
@@ -48,6 +50,16 @@ test("every enabled tray item has a real calculation result", () => {
         [102, 9],
       ],
       receivedAt: Date.now(),
+    },
+    tradeData = {
+      loading: false,
+      complete: true,
+      startTime: candles.at(-10).time,
+      endTime: candles.at(-1).closeTime,
+      trades: [
+        { id: 1, price: 120, quantity: 2, time: candles.at(-3).time, buyerMaker: false },
+        { id: 2, price: 121, quantity: 3, time: candles.at(-2).time, buyerMaker: true },
+      ],
     };
   for (const tool of TOOLS.values()) {
     if (!tool.available) continue;
@@ -57,6 +69,9 @@ test("every enabled tray item has a real calculation result", () => {
         calculateAdvanced(tool.id, candles, tool.defaults, {
           intervalMs: 3600000,
           depth,
+          tradeData,
+          market: { tickSize: 0.01 },
+          toolName: tool.name,
         });
       if (!result?.kind) failures.push(tool.id);
     } catch (error) {
@@ -64,6 +79,47 @@ test("every enabled tray item has a real calculation result", () => {
     }
   }
   assert.deepEqual(failures, []);
+});
+test("all requested volume-by-price and order-flow tools are enabled", () => {
+  for (const id of [
+    "fixed_profile",
+    "session_profile",
+    "visible_profile",
+    "profile_levels",
+    "footprint",
+  ])
+    assert.equal(TOOLS.get(id).available, true, id);
+});
+test("volume profile uses exact trade-side volume and a 70% value area", () => {
+  const profile = buildVolumeProfile(
+    [
+      { price: 100, quantity: 2, buyerMaker: false },
+      { price: 100, quantity: 3, buyerMaker: true },
+      { price: 101, quantity: 1, buyerMaker: false },
+    ],
+    10,
+    1,
+  );
+  assert.equal(profile.totalVolume, 6);
+  assert.equal(profile.bins[0].buy, 2);
+  assert.equal(profile.bins[0].sell, 3);
+  assert.equal(profile.poc, 100.5);
+  assert.ok(profile.val <= profile.poc && profile.vah >= profile.poc);
+});
+test("footprint maps buyer- and seller-initiated trades to their candle", () => {
+  const candles = series(2);
+  const footprint = buildFootprint(
+    [
+      { price: 100, quantity: 2, time: candles[0].time + 1, buyerMaker: false },
+      { price: 100, quantity: 1, time: candles[0].time + 2, buyerMaker: true },
+    ],
+    candles,
+    1,
+    20,
+  );
+  assert.equal(footprint.rows[0].index, 0);
+  assert.equal(footprint.rows[0].cells[0].buy, 2);
+  assert.equal(footprint.rows[0].cells[0].sell, 1);
 });
 test("all ten requested tool groups remain present", () => {
   assert.equal(TOOL_GROUPS.length, 10);

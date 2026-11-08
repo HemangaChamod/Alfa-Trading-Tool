@@ -1,4 +1,8 @@
-import { MarketData, intervalMs as intervalToMs } from "./data.js";
+import {
+  MarketData,
+  applyAggregateTradeToCandle,
+  intervalMs as intervalToMs,
+} from "./data.js";
 import { AlfaChart } from "./chart.js";
 import { calculate } from "./indicators.js";
 import { calculateAdvanced } from "./advanced-indicators.js";
@@ -23,8 +27,25 @@ let market = null,
   hoverIndex = null,
   toastTimer;
 let active = [];
-let auxiliary = { depth: null };
+const TRADE_TOOL_IDS = new Set([
+  "fixed_profile",
+  "session_profile",
+  "visible_profile",
+  "profile_levels",
+  "footprint",
+]);
+const VISIBLE_TRADE_TOOL_IDS = new Set([
+  "visible_profile",
+  "profile_levels",
+  "footprint",
+]);
+let auxiliary = { depth: null, tradeStudies: new Map() };
 let depthTimer = null;
+let realtimeFrame = null;
+let tradeRenderTimer = null;
+let visibleReloadTimer = null;
+let lastRealtimeAt = 0;
+const tradeControllers = new Map();
 
 const chart = new AlfaChart($("#chartCanvas"), {
   onHover: (c, i) => {
@@ -92,7 +113,12 @@ function renderActive() {
     b.addEventListener("click", () => {
       const i = Number(b.dataset.index),
         action = b.dataset.action;
-      if (action === "remove") active.splice(i, 1);
+      if (action === "remove") {
+        const [removed] = active.splice(i, 1);
+        tradeControllers.get(removed.id)?.abort();
+        tradeControllers.delete(removed.id);
+        auxiliary.tradeStudies.delete(removed.id);
+      }
       if (action === "visibility")
         active[i].visible = active[i].visible === false;
       if (action === "settings") return openSettings(i);
@@ -111,7 +137,12 @@ async function toggleTool(id) {
     return;
   }
   const existing = active.findIndex((a) => a.id === id);
-  if (existing >= 0) active.splice(existing, 1);
+  if (existing >= 0) {
+    active.splice(existing, 1);
+    tradeControllers.get(id)?.abort();
+    tradeControllers.delete(id);
+    auxiliary.tradeStudies.delete(id);
+  }
   else {
     if (id === "orderbook_depth") {
       if (!market) {
@@ -137,10 +168,12 @@ async function toggleTool(id) {
   recalculate();
   $("#toolsTray").classList.add("hidden");
   $("#toolsButton").setAttribute("aria-expanded", "false");
+  if (existing < 0 && TRADE_TOOL_IDS.has(id)) loadTradeStudy(id, true);
 }
 
-function recalculate() {
+function recalculate(updateControls = true, includeTradeStudies = true) {
   for (const a of active) {
+    if (TRADE_TOOL_IDS.has(a.id) && !includeTradeStudies && a.result) continue;
     try {
       a.result =
         calculate(a.id, candles, a.settings) ||
@@ -148,6 +181,8 @@ function recalculate() {
           intervalMs: intervalToMs(interval),
           market,
           depth: auxiliary.depth,
+          tradeData: auxiliary.tradeStudies.get(a.id),
+          toolName: TOOLS.get(a.id)?.name,
         });
       if (!a.result) throw new Error("No calculation registered");
     } catch (e) {
@@ -157,7 +192,104 @@ function recalculate() {
     }
   }
   chart.setStudies(active.map((a) => ({ ...a, tool: TOOLS.get(a.id) })));
-  renderActive();
+  if (updateControls) renderActive();
+}
+
+function tradeRange(id, settings = {}) {
+  if (!candles.length) return null;
+  const now = Math.min(Date.now(), candles.at(-1).closeTime);
+  if (id === "fixed_profile") {
+    const count = Math.max(1, Number(settings.rangeCandles) || 30);
+    const startIndex = Math.max(0, candles.length - count);
+    return { startTime: candles[startIndex].time, endTime: now };
+  }
+  if (id === "session_profile") {
+    const latest = new Date(candles.at(-1).time);
+    const startTime = Date.UTC(
+      latest.getUTCFullYear(),
+      latest.getUTCMonth(),
+      latest.getUTCDate(),
+    );
+    return { startTime, endTime: now };
+  }
+  const visible = chart.range();
+  const first = candles[visible.start];
+  const last = candles[Math.max(visible.start, visible.end - 1)];
+  return first && last
+    ? { startTime: first.time, endTime: Math.min(now, last.closeTime) }
+    : null;
+}
+
+async function loadTradeStudy(id, force = false) {
+  const item = active.find((entry) => entry.id === id);
+  if (!item || !market || !TRADE_TOOL_IDS.has(id)) return;
+  const range = tradeRange(id, item.settings);
+  if (!range || range.endTime <= range.startTime) return;
+  const previous = auxiliary.tradeStudies.get(id);
+  if (
+    !force &&
+    previous?.complete &&
+    previous.startTime === range.startTime &&
+    Math.abs(previous.endTime - range.endTime) < 1000
+  )
+    return;
+
+  tradeControllers.get(id)?.abort();
+  const controller = new AbortController();
+  tradeControllers.set(id, controller);
+  auxiliary.tradeStudies.set(id, {
+    loading: true,
+    complete: false,
+    trades: [],
+    progress: { trades: 0 },
+    ...range,
+    marketId: market.id,
+    interval,
+  });
+  recalculate(false, true);
+  try {
+    const result = await data.aggregateTrades(market, range.startTime, range.endTime, {
+      maxTrades: 100000,
+      signal: controller.signal,
+      onProgress: (progress) => {
+        const current = auxiliary.tradeStudies.get(id);
+        if (current) current.progress = progress;
+      },
+    });
+    if (controller.signal.aborted || tradeControllers.get(id) !== controller)
+      return;
+    auxiliary.tradeStudies.set(id, {
+      ...result,
+      loading: false,
+      marketId: market.id,
+      interval,
+      ids: new Set(result.trades.map((trade) => trade.id)),
+    });
+    recalculate(false, true);
+  } catch (error) {
+    if (error.name === "AbortError") return;
+    auxiliary.tradeStudies.set(id, {
+      loading: false,
+      complete: false,
+      trades: [],
+      ...range,
+      error: error.message,
+    });
+    recalculate(false, true);
+  }
+}
+
+function loadActiveTradeStudies(force = false) {
+  for (const item of active)
+    if (TRADE_TOOL_IDS.has(item.id)) loadTradeStudy(item.id, force);
+}
+
+function scheduleVisibleTradeReload() {
+  clearTimeout(visibleReloadTimer);
+  visibleReloadTimer = setTimeout(() => {
+    for (const item of active)
+      if (VISIBLE_TRADE_TOOL_IDS.has(item.id)) loadTradeStudy(item.id);
+  }, 450);
 }
 async function refreshDepth() {
   if (!market || !active.some((a) => a.id === "orderbook_depth")) return;
@@ -215,6 +347,7 @@ $("#settingsApply").addEventListener("click", (e) => {
   if (tool.id === "pivots") a.settings.variant = $("#set_variant").value;
   $("#settingsDialog").close();
   recalculate();
+  if (TRADE_TOOL_IDS.has(tool.id)) loadTradeStudy(tool.id, true);
 });
 
 function renderSearch() {
@@ -238,6 +371,9 @@ function renderSearch() {
 async function selectMarket(next) {
   market = next;
   auxiliary.depth = null;
+  for (const controller of tradeControllers.values()) controller.abort();
+  tradeControllers.clear();
+  auxiliary.tradeStudies.clear();
   $("#searchPopover").classList.add("hidden");
   $("#searchLabel").textContent = next.pair;
   $("#pairLabel").textContent = next.pair;
@@ -260,13 +396,29 @@ async function selectMarket(next) {
       }
     chart.setData(candles, false);
     recalculate();
+    loadActiveTradeStudies(true);
     syncDepthTimer();
     updateCandleState();
-    data.stream(next, interval, onLive, (s) =>
-      state(
-        s === "live" ? "Live" : s === "error" ? "Stream error" : "Reconnecting",
-        s === "live" ? "live" : s === "error" ? "error" : "pending",
-      ),
+    data.stream(
+      next,
+      interval,
+      onLive,
+      (s) =>
+        state(
+          s === "live"
+            ? "Live"
+            : s === "error"
+              ? "Stream error"
+              : s === "connecting"
+                ? "Connecting"
+                : "Reconnecting",
+          s === "live" ? "live" : s === "error" ? "error" : "pending",
+        ),
+      onTrade,
+      ({ latency }) => {
+        lastRealtimeAt = Date.now();
+        state(`Live · ${latency}ms`, "live");
+      },
     );
     showLoading(false);
   } catch (e) {
@@ -282,14 +434,81 @@ function onLive(c) {
   if (!last || c.time > last.time) candles.push(c);
   else if (c.time === last.time) candles[candles.length - 1] = c;
   else return;
-  chart.setData(candles, true);
-  recalculate();
-  updateCandleState();
+  scheduleRealtimeRender();
+}
+function onTrade(trade) {
+  const last = candles.at(-1);
+  if (!last) return;
+  if (trade.time >= last.time && trade.time <= last.closeTime) {
+    candles[candles.length - 1] = applyAggregateTradeToCandle(last, trade);
+  } else if (trade.time > last.closeTime) {
+    const duration = intervalToMs(interval);
+    const time = last.closeTime + 1;
+    candles.push(
+      applyAggregateTradeToCandle(
+        {
+          time,
+          open: last.close,
+          high: last.close,
+          low: last.close,
+          close: last.close,
+          volume: 0,
+          quoteVolume: 0,
+          trades: 0,
+          takerBuyBase: 0,
+          closeTime: time + duration - 1,
+          closed: false,
+        },
+        trade,
+      ),
+    );
+  }
+
+  let tradeStudyChanged = false;
+  for (const item of active) {
+    if (!TRADE_TOOL_IDS.has(item.id) || item.id === "fixed_profile") continue;
+    const study = auxiliary.tradeStudies.get(item.id);
+    const visibleAtLatest = chart.range().end >= candles.length - 1;
+    if (
+      !study?.complete ||
+      trade.time < study.startTime ||
+      (VISIBLE_TRADE_TOOL_IDS.has(item.id) &&
+        trade.time > study.endTime &&
+        !visibleAtLatest)
+    )
+      continue;
+    study.ids ||= new Set(study.trades.map((entry) => entry.id));
+    if (study.ids.has(trade.id)) continue;
+    study.ids.add(trade.id);
+    study.trades.push(trade);
+    study.endTime = Math.max(study.endTime, trade.time);
+    tradeStudyChanged = true;
+  }
+  scheduleRealtimeRender();
+  if (tradeStudyChanged) scheduleTradeRender();
+}
+
+function scheduleRealtimeRender() {
+  if (realtimeFrame) return;
+  realtimeFrame = requestAnimationFrame(() => {
+    realtimeFrame = null;
+    chart.setData(candles, true);
+    recalculate(false, false);
+    updateCandleState();
+  });
+}
+
+function scheduleTradeRender() {
+  if (tradeRenderTimer) return;
+  tradeRenderTimer = setTimeout(() => {
+    tradeRenderTimer = null;
+    recalculate(false, true);
+  }, 300);
 }
 function updateCandleState() {
   const c = candles.at(-1);
   $("#candleState").textContent = c
-    ? `${c.closed ? "Latest closed" : "Forming candle"} · ${new Date(c.time).toISOString().replace(".000Z", "Z")} · ${candles.length} loaded`
+    ? `${c.closed ? "Latest closed" : "Forming candle"} · ${new Date(c.time).toISOString().replace(".000Z", "Z")} · updated ${new Date(c.eventTime || Date.now()).toISOString().slice(11, 23)} UTC · ${candles.length} loaded`
     : "No candles";
 }
 async function loadOlder() {
@@ -306,6 +525,7 @@ async function loadOlder() {
       chart.setData(candles, true);
       chart.right = oldRight + fresh.length;
       recalculate();
+      scheduleVisibleTradeReload();
       toast(`Loaded ${fresh.length} older candles`);
     } else toast("No more history returned by this source");
     state("Live", "live");
@@ -375,6 +595,7 @@ function fallbackMarkets() {
       typeLabel: type === "spot" ? "Spot" : "USDT-M Perpetual",
       status: "TRADING",
       volumeUnit: `${base} base volume`,
+      tickSize: { BTC: 0.01, ETH: 0.01, BNB: 0.01 }[base] || 0.0001,
     })),
   );
 }
@@ -406,6 +627,9 @@ function loadSaved() {
 function restoreDefault() {
   localStorage.removeItem("alfa-chart-layout");
   active = [];
+  for (const controller of tradeControllers.values()) controller.abort();
+  tradeControllers.clear();
+  auxiliary.tradeStudies.clear();
   syncDepthTimer();
   interval = "4h";
   $("#timeframe").value = interval;
@@ -456,11 +680,23 @@ $("#timeframe").addEventListener("change", (e) => {
 $("#chartType").addEventListener("change", (e) =>
   chart.setType(e.target.value),
 );
-$("#fitButton").addEventListener("click", () => chart.fit());
-$("#brandButton").addEventListener("click", () => chart.fit());
-$("#latestButton").addEventListener("click", () => chart.latest());
+$("#fitButton").addEventListener("click", () => {
+  chart.fit();
+  scheduleVisibleTradeReload();
+});
+$("#brandButton").addEventListener("click", () => {
+  chart.fit();
+  scheduleVisibleTradeReload();
+});
+$("#latestButton").addEventListener("click", () => {
+  chart.latest();
+  scheduleVisibleTradeReload();
+});
 $("#clearAll").addEventListener("click", () => {
   active = [];
+  for (const controller of tradeControllers.values()) controller.abort();
+  tradeControllers.clear();
+  auxiliary.tradeStudies.clear();
   syncDepthTimer();
   recalculate();
 });
@@ -488,6 +724,7 @@ $("#jumpApply").addEventListener("click", (e) => {
   const t = Date.parse($("#jumpDate").value + "Z");
   if (Number.isFinite(t)) {
     chart.jumpTo(t);
+    scheduleVisibleTradeReload();
     $("#dateDialog").close();
   } else toast("Enter a valid UTC date");
 });
@@ -511,6 +748,7 @@ $("#asOfButton").addEventListener("click", () => {
   } else {
     chart.setAsOf(null);
     chart.latest();
+    scheduleVisibleTradeReload();
     $("#asOfButton").textContent = "As-of: off";
   }
 });
@@ -532,6 +770,15 @@ document.addEventListener("click", (e) => {
   if (!e.target.closest(".search-wrap"))
     $("#searchPopover").classList.add("hidden");
 });
+
+$("#chartCanvas").addEventListener("wheel", scheduleVisibleTradeReload, {
+  passive: true,
+});
+$("#chartCanvas").addEventListener("pointerup", scheduleVisibleTradeReload);
+setInterval(() => {
+  if (lastRealtimeAt && Date.now() - lastRealtimeAt > 10000)
+    state("Live feed stale", "error");
+}, 3000);
 
 const saved = loadSaved();
 if (saved?.chartType) {

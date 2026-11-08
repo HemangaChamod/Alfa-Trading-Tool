@@ -1,7 +1,7 @@
 const SPOT_REST = "https://api.binance.com";
 const FUTURES_REST = "https://fapi.binance.com";
-const SPOT_WS = "wss://stream.binance.com:9443/ws";
-const FUTURES_WS = "wss://fstream.binance.com/ws";
+const SPOT_WS = "wss://stream.binance.com:9443";
+const FUTURES_WS = "wss://fstream.binance.com";
 
 const COMMON_NAMES = {
   BTC: "Bitcoin",
@@ -39,6 +39,9 @@ const COMMON_NAMES = {
 
 function marketFromSymbol(s, type) {
   const quote = s.quoteAsset;
+  const priceFilter = (s.filters || []).find(
+    (filter) => filter.filterType === "PRICE_FILTER",
+  );
   return {
     id: `binance:${type}:${s.symbol}`,
     symbol: s.symbol,
@@ -51,6 +54,7 @@ function marketFromSymbol(s, type) {
     typeLabel: type === "spot" ? "Spot" : "USDT-M Perpetual",
     status: s.status,
     pricePrecision: s.quotePrecision ?? s.pricePrecision ?? 8,
+    tickSize: Number(priceFilter?.tickSize) || 10 ** -(s.pricePrecision ?? 8),
     volumeUnit: `${s.baseAsset} base volume`,
   };
 }
@@ -60,6 +64,8 @@ export class MarketData {
     this.markets = [];
     this.socket = null;
     this.controller = null;
+    this.streamGeneration = 0;
+    this.reconnectTimer = null;
   }
   async loadMarkets() {
     const signal = AbortSignal.timeout(8000);
@@ -189,44 +195,231 @@ export class MarketData {
       receivedAt: Date.now(),
     };
   }
-  stream(market, interval, onCandle, onState) {
-    this.closeStream();
-    const base = market.type === "spot" ? SPOT_WS : FUTURES_WS;
-    const url = `${base}/${market.symbol.toLowerCase()}@kline_${interval}`;
-    const ws = new WebSocket(url);
-    this.socket = ws;
-    ws.onopen = () => onState?.("live");
-    ws.onclose = () => onState?.("closed");
-    ws.onerror = () => onState?.("error");
-    ws.onmessage = (e) => {
-      try {
-        const d = JSON.parse(e.data),
-          k = d.k;
-        if (!k) return;
-        onCandle({
-          time: Number(k.t),
-          open: Number(k.o),
-          high: Number(k.h),
-          low: Number(k.l),
-          close: Number(k.c),
-          volume: Number(k.v),
-          quoteVolume: Number(k.q),
-          trades: Number(k.n),
-          takerBuyBase: Number(k.V),
-          closeTime: Number(k.T),
-          closed: Boolean(k.x),
+  async aggregateTrades(
+    market,
+    startTime,
+    endTime,
+    { maxTrades = 100000, onProgress, signal } = {},
+  ) {
+    if (!Number.isFinite(startTime) || !Number.isFinite(endTime)) {
+      throw new Error("A valid trade-history range is required");
+    }
+    if (endTime <= startTime) throw new Error("Trade range is empty");
+
+    const path =
+      market.type === "spot" ? "/api/v3/aggTrades" : "/fapi/v1/aggTrades";
+    const trades = [];
+    const seen = new Set();
+    const oneHour = 60 * 60 * 1000;
+
+    for (
+      let chunkStart = startTime;
+      chunkStart <= endTime;
+      chunkStart += oneHour
+    ) {
+      const chunkEnd = Math.min(endTime, chunkStart + oneHour - 1);
+      let fromId = null;
+      let page = 0;
+
+      while (true) {
+        const query = new URLSearchParams({
+          symbol: market.symbol,
+          limit: "1000",
         });
-      } catch {}
+        if (fromId == null) {
+          query.set("startTime", String(chunkStart));
+          query.set("endTime", String(chunkEnd));
+        } else {
+          query.set("fromId", String(fromId));
+        }
+
+        const timeout = AbortSignal.timeout(12000);
+        const requestSignal = signal
+          ? AbortSignal.any([signal, timeout])
+          : timeout;
+        const response = await fetch(
+          `${this.endpoint(market)}${path}?${query}`,
+          { signal: requestSignal },
+        );
+        if (!response.ok) {
+          throw new Error(
+            `${market.venue} trade-history request failed (${response.status})`,
+          );
+        }
+
+        const rows = await response.json();
+        if (!Array.isArray(rows) || !rows.length) break;
+        const normalized = normalizeAggregateTrades(rows);
+        let passedChunkEnd = false;
+
+        for (const trade of normalized) {
+          if (trade.time > chunkEnd) {
+            passedChunkEnd = true;
+            break;
+          }
+          if (
+            trade.time >= chunkStart &&
+            trade.time <= chunkEnd &&
+            !seen.has(trade.id)
+          ) {
+            seen.add(trade.id);
+            trades.push(trade);
+            if (trades.length > maxTrades) {
+              const error = new Error(
+                `This range contains more than ${maxTrades.toLocaleString()} aggregate trades. Zoom in or reduce the fixed range.`,
+              );
+              error.code = "TRADE_RANGE_TOO_LARGE";
+              throw error;
+            }
+          }
+        }
+
+        page += 1;
+        onProgress?.({ trades: trades.length, page, chunkStart, chunkEnd });
+        const last = normalized.at(-1);
+        if (passedChunkEnd || rows.length < 1000 || !last) break;
+        fromId = last.id + 1;
+      }
+    }
+
+    return {
+      trades: trades.sort((a, b) => a.time - b.time || a.id - b.id),
+      startTime,
+      endTime,
+      complete: true,
+      loadedAt: Date.now(),
     };
-    return ws;
+  }
+  stream(market, interval, onCandle, onState, onTrade, onEvent) {
+    this.closeStream();
+    const generation = this.streamGeneration;
+    const base = market.type === "spot" ? SPOT_WS : FUTURES_WS;
+    const symbol = market.symbol.toLowerCase();
+    const streams = `${symbol}@kline_${interval}/${symbol}@aggTrade`;
+    const url = `${base}/stream?streams=${streams}`;
+
+    const connect = () => {
+      if (generation !== this.streamGeneration) return;
+      onState?.("connecting");
+      const ws = new WebSocket(url);
+      this.socket = ws;
+      let hasKline = false;
+      let lastKlineEventTime = 0;
+      let lastTradeId = -1;
+
+      ws.onopen = () => onState?.("live");
+      ws.onerror = () => onState?.("error");
+      ws.onclose = () => {
+        if (generation !== this.streamGeneration) return;
+        this.socket = null;
+        onState?.("reconnecting");
+        this.reconnectTimer = setTimeout(connect, 1500);
+      };
+      ws.onmessage = (event) => {
+        try {
+          const envelope = JSON.parse(event.data);
+          const payload = envelope.data || envelope;
+          const eventTime = Number(payload.E || payload.T || Date.now());
+          onEvent?.({
+            type: payload.e,
+            eventTime,
+            receivedAt: Date.now(),
+            latency: Math.max(0, Date.now() - eventTime),
+          });
+
+          if (payload.e === "kline" && payload.k) {
+            const k = payload.k;
+            hasKline = true;
+            lastKlineEventTime = Math.max(lastKlineEventTime, eventTime);
+            onCandle({
+              time: Number(k.t),
+              open: Number(k.o),
+              high: Number(k.h),
+              low: Number(k.l),
+              close: Number(k.c),
+              volume: Number(k.v),
+              quoteVolume: Number(k.q),
+              trades: Number(k.n),
+              takerBuyBase: Number(k.V),
+              closeTime: Number(k.T),
+              closed: Boolean(k.x),
+              eventTime,
+            });
+            return;
+          }
+
+          if (payload.e === "aggTrade" && hasKline) {
+            const trade = normalizeAggregateTrade(payload);
+            if (
+              trade &&
+              trade.id > lastTradeId &&
+              trade.time > lastKlineEventTime
+            ) {
+              lastTradeId = trade.id;
+              onTrade?.(trade);
+            }
+          }
+        } catch (error) {
+          console.warn("Ignored malformed live market event", error);
+        }
+      };
+    };
+
+    connect();
+    return this.socket;
   }
   closeStream() {
+    this.streamGeneration += 1;
+    clearTimeout(this.reconnectTimer);
+    this.reconnectTimer = null;
     if (this.socket) {
       this.socket.onclose = null;
       this.socket.close();
       this.socket = null;
     }
   }
+}
+
+export function normalizeAggregateTrade(row) {
+  if (!row || typeof row !== "object") return null;
+  const trade = {
+    id: Number(row.a),
+    price: Number(row.p),
+    quantity: Number(row.q),
+    time: Number(row.T),
+    buyerMaker: Boolean(row.m),
+  };
+  return [trade.id, trade.price, trade.quantity, trade.time].every(
+    Number.isFinite,
+  ) &&
+    trade.price > 0 &&
+    trade.quantity >= 0
+    ? trade
+    : null;
+}
+
+export function normalizeAggregateTrades(rows) {
+  return (rows || []).map(normalizeAggregateTrade).filter(Boolean);
+}
+
+export function applyAggregateTradeToCandle(candle, trade) {
+  if (!candle || !trade) return candle;
+  const quantity = Number(trade.quantity);
+  const price = Number(trade.price);
+  if (!Number.isFinite(quantity) || !Number.isFinite(price)) return candle;
+  return {
+    ...candle,
+    high: Math.max(candle.high, price),
+    low: Math.min(candle.low, price),
+    close: price,
+    volume: (candle.volume || 0) + quantity,
+    quoteVolume: (candle.quoteVolume || 0) + price * quantity,
+    trades: (candle.trades || 0) + 1,
+    takerBuyBase:
+      (candle.takerBuyBase || 0) + (trade.buyerMaker ? 0 : quantity),
+    closed: false,
+    eventTime: trade.time,
+  };
 }
 
 export function normalizeCandles(rows) {
