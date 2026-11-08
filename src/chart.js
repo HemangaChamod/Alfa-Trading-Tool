@@ -379,15 +379,6 @@ export class AlfaChart {
         w,
         Math.max(1, Math.abs(yc - yo)),
       );
-      if (c.closed === false) {
-        g.strokeStyle = "#dce7f7";
-        g.strokeRect(
-          x - w / 2,
-          Math.min(yo, yc),
-          w,
-          Math.max(1, Math.abs(yc - yo)),
-        );
-      }
     }
   }
   line(values, color, start, end, rect, b, width = 1.4, colorBy) {
