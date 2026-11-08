@@ -415,9 +415,9 @@ async function selectMarket(next) {
           s === "live" ? "live" : s === "error" ? "error" : "pending",
         ),
       onTrade,
-      ({ latency }) => {
+      () => {
         lastRealtimeAt = Date.now();
-        state(`Live · ${latency}ms`, "live");
+        state("Live", "live");
       },
     );
     showLoading(false);
